@@ -157,6 +157,11 @@ class ParallelConfig:
     enable_dbo: bool = False
     """Enable dual batch overlap for the model executor."""
 
+    enable_dual_stream_wrapper: bool = False
+    """Enable dual stream wrapper for NPU model execution. When enabled, uses
+    DualStreamUBatchWrapper instead of AscendUBatchWrapper for dual stream
+    execution with separate graph pools and streams."""
+
     dbo_decode_token_threshold: int = 32
     """The threshold for dual batch overlap for batches only containing decodes.
     If the number of tokens in the request is greater than this threshold,
