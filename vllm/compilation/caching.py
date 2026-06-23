@@ -15,6 +15,9 @@ from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.utils.hashing import safe_hash
 
+from .piecewise_runtime import (PiecewiseRuntimeHandle,
+                                maybe_capture_piecewise_runtime_args)
+
 try:
     from torch._dynamo.aot_compile import SerializableCallable
 except ImportError:
@@ -37,12 +40,20 @@ class VllmSerializableFunction(SerializableCallable):
     serializing the Dynamo fx graph plus example inputs.
     """
 
-    def __init__(self, graph_module, example_inputs, prefix, optimized_call):
+    def __init__(
+        self,
+        graph_module,
+        example_inputs,
+        prefix,
+        optimized_call,
+        piecewise_runtime_handle: PiecewiseRuntimeHandle | None = None,
+    ):
         assert isinstance(graph_module, torch.fx.GraphModule)
         self.graph_module = graph_module
         self.example_inputs = example_inputs
         self.prefix = prefix
         self.optimized_call = optimized_call
+        self.piecewise_runtime_handle = piecewise_runtime_handle
         self.shape_env = None
         sym_input = next(
             (i for i in self.example_inputs if isinstance(i, torch.SymInt)), None
@@ -51,6 +62,7 @@ class VllmSerializableFunction(SerializableCallable):
             self.shape_env = sym_input.node.shape_env
 
     def __call__(self, *args, **kwargs):
+        maybe_capture_piecewise_runtime_args(self, args, kwargs)
         return self.optimized_call(*args, **kwargs)
 
     @classmethod
@@ -63,6 +75,7 @@ class VllmSerializableFunction(SerializableCallable):
 
         state = compiled_fn.__dict__.copy()
         state.pop("optimized_call")
+        state.pop("piecewise_runtime_handle", None)
         state.pop("shape_env")
         for node in state["graph_module"].graph.nodes:
             node.meta.pop("source_fn_stack", None)
@@ -120,9 +133,10 @@ class VllmSerializableFunction(SerializableCallable):
                 for i, inp in enumerate(fn.example_inputs)
             ]
             with tracing(TracingContext(fake_mode)):
-                fn.optimized_call = vllm_backend(
-                    state["graph_module"], compile_inputs
-                ).optimized_call
+                compiled = vllm_backend(state["graph_module"], compile_inputs)
+                fn.optimized_call = compiled.optimized_call
+                fn.piecewise_runtime_handle = (
+                    compiled.piecewise_runtime_handle)
             return fn.optimized_call(*example_inputs)
 
         fn = cls(**state, optimized_call=optimized_call)

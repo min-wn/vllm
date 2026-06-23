@@ -109,7 +109,6 @@ class Worker(WorkerBase):
         else:
             self.profiler = None
 
-        self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
 
     def sleep(self, level: int = 1) -> None:
         from vllm.device_allocator.cumem import CuMemAllocator

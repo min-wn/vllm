@@ -45,6 +45,8 @@ from .compiler_interface import (
 from .counter import compilation_counter
 from .inductor_pass import InductorPass
 from .pass_manager import PostGradPassManager
+from .piecewise_runtime import (PiecewiseRuntimeHandle,
+                                attach_piecewise_runtime_handle)
 
 logger = init_logger(__name__)
 
@@ -796,8 +798,22 @@ class VllmBackend:
             self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
             or not self.compilation_config.cudagraph_copy_inputs
         ):
+            optimized_call = self.split_gm
+            handle = PiecewiseRuntimeHandle(
+                split_gm=self.split_gm,
+                piecewise_graphs=self.piecewise_graphs,
+                optimized_call=optimized_call,
+                sym_tensor_indices=[],
+                input_buffers=[],
+                cudagraph_copy_inputs=False,
+            )
+            attach_piecewise_runtime_handle(optimized_call, handle)
             return VllmSerializableFunction(
-                graph, example_inputs, self.prefix, self.split_gm
+                graph,
+                example_inputs,
+                self.prefix,
+                optimized_call,
+                piecewise_runtime_handle=handle,
             )
 
         # index of tensors that have symbolic shapes (batch size)
@@ -834,6 +850,20 @@ class VllmBackend:
                 list_args[index] = static_tensor
             return self.split_gm(*list_args)
 
+        handle = PiecewiseRuntimeHandle(
+            split_gm=self.split_gm,
+            piecewise_graphs=self.piecewise_graphs,
+            optimized_call=copy_and_call,
+            sym_tensor_indices=list(self.sym_tensor_indices),
+            input_buffers=list(self.input_buffers),
+            cudagraph_copy_inputs=True,
+        )
+        attach_piecewise_runtime_handle(copy_and_call, handle)
+        attach_piecewise_runtime_handle(self.split_gm, handle)
         return VllmSerializableFunction(
-            graph, example_inputs, self.prefix, copy_and_call
+            graph,
+            example_inputs,
+            self.prefix,
+            copy_and_call,
+            piecewise_runtime_handle=handle,
         )

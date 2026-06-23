@@ -87,6 +87,126 @@ class CudagraphDispatcher:
         )
         self.cudagraph_keys[runtime_mode].add(batch_descriptor)
 
+    def _create_inplace_offset_batch_descriptor(
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        has_lora: bool,
+        start_num_tokens: int,
+        graph_variant: str = "",
+        attention_backend: str = "",
+        capture_metadata_mode: str = "",
+    ) -> BatchDescriptor:
+        if num_tokens <= 0:
+            raise ValueError("num_tokens must be positive for inplace offset keys")
+        if start_num_tokens <= 0:
+            raise ValueError(
+                "start_num_tokens must be positive for inplace offset keys"
+            )
+        if not uniform_decode:
+            raise ValueError("inplace offset keys only support uniform decode")
+        if num_tokens % self.uniform_decode_query_len != 0:
+            raise ValueError(
+                "num_tokens must be divisible by uniform_decode_query_len "
+                "for inplace offset keys"
+            )
+
+        return BatchDescriptor(
+            num_tokens=num_tokens,
+            num_reqs=num_tokens // self.uniform_decode_query_len,
+            uniform=True,
+            has_lora=has_lora,
+            start_num_tokens=start_num_tokens,
+            graph_variant=graph_variant,
+            attention_backend=attention_backend,
+            capture_metadata_mode=capture_metadata_mode,
+        )
+
+    def _create_descriptor_aware_batch_descriptor(
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        has_lora: bool,
+        *,
+        num_reqs: int | None = None,
+        graph_variant: str = "",
+        attention_backend: str = "",
+        capture_metadata_mode: str = "",
+    ) -> BatchDescriptor:
+        if num_tokens <= 0:
+            raise ValueError(
+                "num_tokens must be positive for descriptor-aware keys")
+        if uniform_decode:
+            if num_tokens % self.uniform_decode_query_len != 0:
+                raise ValueError(
+                    "num_tokens must be divisible by "
+                    "uniform_decode_query_len for uniform descriptor-aware "
+                    "keys")
+            if num_reqs is None:
+                num_reqs = num_tokens // self.uniform_decode_query_len
+
+        return BatchDescriptor(
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            uniform=uniform_decode,
+            has_lora=has_lora,
+            graph_variant=graph_variant,
+            attention_backend=attention_backend,
+            capture_metadata_mode=capture_metadata_mode,
+        )
+
+    def _dispatch_inplace_offset_key(
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        has_lora: bool,
+        disable_full: bool,
+        start_num_tokens: int,
+        allow_inplace_lazy_key: bool,
+        allow_inplace_offset_key: bool,
+        graph_variant: str = "",
+        attention_backend: str = "",
+        capture_metadata_mode: str = "",
+    ) -> tuple[CUDAGraphMode, BatchDescriptor] | None:
+        if start_num_tokens == 0:
+            return None
+
+        no_graph_desc = BatchDescriptor(
+            num_tokens=num_tokens,
+            start_num_tokens=start_num_tokens,
+            graph_variant=graph_variant,
+            attention_backend=attention_backend,
+            capture_metadata_mode=capture_metadata_mode,
+        )
+        if not allow_inplace_offset_key:
+            return CUDAGraphMode.NONE, no_graph_desc
+
+        runtime_mode = self.cudagraph_mode.decode_mode()
+        if runtime_mode == CUDAGraphMode.FULL and disable_full:
+            runtime_mode = (
+                CUDAGraphMode.PIECEWISE
+                if self.cudagraph_mode.has_mode(CUDAGraphMode.PIECEWISE)
+                else CUDAGraphMode.NONE)
+        if runtime_mode not in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            return CUDAGraphMode.NONE, no_graph_desc
+
+        batch_desc = self._create_inplace_offset_batch_descriptor(
+            num_tokens=num_tokens,
+            uniform_decode=uniform_decode,
+            has_lora=has_lora,
+            start_num_tokens=start_num_tokens,
+            graph_variant=graph_variant,
+            attention_backend=attention_backend,
+            capture_metadata_mode=capture_metadata_mode,
+        )
+        if batch_desc in self.cudagraph_keys[runtime_mode]:
+            return runtime_mode, batch_desc
+        if not allow_inplace_lazy_key:
+            return CUDAGraphMode.NONE, batch_desc
+        if batch_desc not in self.cudagraph_keys[runtime_mode]:
+            self.add_cudagraph_key(runtime_mode, batch_desc)
+        return runtime_mode, batch_desc
+
     def initialize_cudagraph_keys(
         self, cudagraph_mode: CUDAGraphMode, uniform_decode_query_len: int
     ):
@@ -146,6 +266,14 @@ class CudagraphDispatcher:
         uniform_decode: bool,
         has_lora: bool,
         disable_full: bool = False,
+        *,
+        num_reqs: int | None = None,
+        start_num_tokens: int = 0,
+        allow_inplace_lazy_key: bool = False,
+        allow_inplace_offset_key: bool = False,
+        graph_variant: str = "",
+        attention_backend: str = "",
+        capture_metadata_mode: str = "",
     ) -> tuple[CUDAGraphMode, BatchDescriptor]:
         """
         Given conditions(e.g.,batch descriptor and if using cascade attention),
@@ -158,7 +286,59 @@ class CudagraphDispatcher:
             or self.cudagraph_mode == CUDAGraphMode.NONE
             or num_tokens > self.compilation_config.max_cudagraph_capture_size
         ):
-            return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
+            return CUDAGraphMode.NONE, BatchDescriptor(
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                uniform=uniform_decode,
+                has_lora=has_lora,
+                start_num_tokens=start_num_tokens,
+                graph_variant=graph_variant,
+                attention_backend=attention_backend,
+                capture_metadata_mode=capture_metadata_mode,
+            )
+
+        inplace_offset_dispatch = self._dispatch_inplace_offset_key(
+            num_tokens=num_tokens,
+            uniform_decode=uniform_decode,
+            has_lora=has_lora,
+            disable_full=disable_full,
+            start_num_tokens=start_num_tokens,
+            allow_inplace_lazy_key=allow_inplace_lazy_key,
+            allow_inplace_offset_key=allow_inplace_offset_key,
+            graph_variant=graph_variant,
+            attention_backend=attention_backend,
+            capture_metadata_mode=capture_metadata_mode,
+        )
+        if inplace_offset_dispatch is not None:
+            return inplace_offset_dispatch
+
+        has_descriptor_variant = bool(graph_variant or attention_backend
+                                      or capture_metadata_mode)
+        if has_descriptor_variant:
+            descriptor = self._create_descriptor_aware_batch_descriptor(
+                num_tokens=num_tokens,
+                uniform_decode=uniform_decode,
+                has_lora=has_lora,
+                num_reqs=num_reqs,
+                graph_variant=graph_variant,
+                attention_backend=attention_backend,
+                capture_metadata_mode=capture_metadata_mode,
+            )
+            if not allow_inplace_lazy_key:
+                return CUDAGraphMode.NONE, descriptor
+
+            runtime_mode = self.cudagraph_mode.mixed_mode()
+            if runtime_mode == CUDAGraphMode.FULL and disable_full:
+                runtime_mode = (
+                    CUDAGraphMode.PIECEWISE
+                    if self.cudagraph_mode.has_mode(CUDAGraphMode.PIECEWISE)
+                    else CUDAGraphMode.NONE)
+            if runtime_mode not in (CUDAGraphMode.FULL,
+                                    CUDAGraphMode.PIECEWISE):
+                return CUDAGraphMode.NONE, descriptor
+            if descriptor not in self.cudagraph_keys[runtime_mode]:
+                self.add_cudagraph_key(runtime_mode, descriptor)
+            return runtime_mode, descriptor
 
         batch_desc = self._create_padded_batch_descriptor(
             num_tokens, uniform_decode, has_lora

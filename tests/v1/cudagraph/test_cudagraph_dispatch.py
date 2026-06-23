@@ -22,6 +22,59 @@ from vllm.platforms import current_platform
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 
 
+def test_batch_descriptor_start_num_tokens_defaults_to_zero():
+    desc = BatchDescriptor(num_tokens=32)
+
+    assert desc.start_num_tokens == 0
+    assert "start_num_tokens" in BatchDescriptor._fields
+
+
+def test_batch_descriptor_start_num_tokens_participates_in_key():
+    first = BatchDescriptor(
+        num_tokens=32,
+        num_reqs=32,
+        uniform=True,
+        has_lora=False,
+        start_num_tokens=256,
+    )
+    second = BatchDescriptor(
+        num_tokens=32,
+        num_reqs=32,
+        uniform=True,
+        has_lora=False,
+        start_num_tokens=384,
+    )
+
+    assert first != second
+    assert len({first, second}) == 2
+
+
+def test_batch_descriptor_relax_preserves_start_num_tokens():
+    desc = BatchDescriptor(
+        num_tokens=32,
+        num_reqs=32,
+        uniform=True,
+        has_lora=False,
+        start_num_tokens=384,
+    )
+
+    relaxed = desc.relax_for_mixed_batch_cudagraphs()
+
+    assert relaxed.num_tokens == 32
+    assert relaxed.num_reqs is None
+    assert relaxed.uniform is False
+    assert relaxed.has_lora is False
+    assert relaxed.start_num_tokens == 384
+
+
+def test_batch_descriptor_positional_compatibility():
+    assert BatchDescriptor(32).start_num_tokens == 0
+    assert BatchDescriptor(32, 32).start_num_tokens == 0
+    assert BatchDescriptor(32, 32, True).start_num_tokens == 0
+    assert BatchDescriptor(32, 32, True, False).start_num_tokens == 0
+    assert BatchDescriptor(num_tokens=32, uniform=True).start_num_tokens == 0
+
+
 # Helper MLP for testing
 class SimpleMLP(nn.Module):
     def __init__(self):
@@ -66,6 +119,34 @@ def _create_vllm_config(
 
 
 class TestCudagraphDispatcher:
+    def _create_dispatcher(
+        self,
+        cudagraph_mode_str: str = "FULL_DECODE_ONLY",
+        compilation_mode: CompilationMode = CompilationMode.NONE,
+        cudagraph_capture_sizes: list[int] | None = None,
+        max_num_seqs: int = 8,
+        speculative_tokens: int | None = None,
+    ) -> CudagraphDispatcher:
+        comp_config = CompilationConfig(
+            cudagraph_mode=cudagraph_mode_str,
+            mode=compilation_mode,
+            cudagraph_capture_sizes=cudagraph_capture_sizes or [1, 8],
+        )
+        config = _create_vllm_config(comp_config, max_num_seqs=max_num_seqs)
+        uniform_decode_query_len = 1
+        if speculative_tokens is not None:
+            config.speculative_config = MagicMock(
+                num_speculative_tokens=speculative_tokens
+            )
+            uniform_decode_query_len += speculative_tokens
+
+        dispatcher = CudagraphDispatcher(config)
+        dispatcher.initialize_cudagraph_keys(
+            cudagraph_mode=comp_config.cudagraph_mode,
+            uniform_decode_query_len=uniform_decode_query_len,
+        )
+        return dispatcher
+
     @pytest.mark.parametrize(
         "cudagraph_mode_str,compilation_mode,lora_config",
         [
@@ -171,6 +252,232 @@ class TestCudagraphDispatcher:
             assert key == desc_full_exact.relax_for_mixed_batch_cudagraphs()
         else:
             assert rt_mode == CUDAGraphMode.NONE
+
+    def test_dispatcher_default_start_num_tokens_is_zero(self):
+        dispatcher = self._create_dispatcher()
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=8,
+            uniform_decode=True,
+            has_lora=False,
+        )
+
+        assert rt_mode == CUDAGraphMode.FULL
+        assert key.start_num_tokens == 0
+
+    def test_dispatcher_adds_inplace_offset_lazy_key(self):
+        dispatcher = self._create_dispatcher()
+        full_key_count = len(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+
+        expected_key = BatchDescriptor(
+            num_tokens=3,
+            num_reqs=3,
+            uniform=True,
+            has_lora=False,
+            start_num_tokens=8,
+        )
+        assert rt_mode == CUDAGraphMode.FULL
+        assert key == expected_key
+        assert key in dispatcher.cudagraph_keys[CUDAGraphMode.FULL]
+        assert len(dispatcher.cudagraph_keys[CUDAGraphMode.FULL]) == full_key_count + 1
+
+    def test_dispatcher_inplace_offset_key_is_not_padded(self):
+        dispatcher = self._create_dispatcher(cudagraph_capture_sizes=[1, 8])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+
+        assert rt_mode == CUDAGraphMode.FULL
+        assert key.num_tokens == 3
+
+    def test_dispatcher_inplace_offset_key_requires_explicit_allow(self):
+        dispatcher = self._create_dispatcher()
+        full_keys_before = set(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+        )
+
+        assert rt_mode == CUDAGraphMode.NONE
+        assert key == BatchDescriptor(num_tokens=3, start_num_tokens=8)
+        assert dispatcher.cudagraph_keys[CUDAGraphMode.FULL] == full_keys_before
+
+    def test_dispatcher_inplace_offset_dispatch_without_lazy_does_not_add_key(self):
+        dispatcher = self._create_dispatcher()
+        full_keys_before = set(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_offset_key=True,
+        )
+
+        assert rt_mode == CUDAGraphMode.NONE
+        assert key == BatchDescriptor(
+            num_tokens=3,
+            num_reqs=3,
+            uniform=True,
+            has_lora=False,
+            start_num_tokens=8,
+        )
+        assert dispatcher.cudagraph_keys[CUDAGraphMode.FULL] == full_keys_before
+
+    def test_dispatcher_inplace_offset_keys_are_distinct_and_reused(self):
+        dispatcher = self._create_dispatcher()
+
+        _, first = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+        full_key_count = len(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+
+        _, repeated = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+        _, second = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=16,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+
+        assert repeated == first
+        assert second != first
+        assert second in dispatcher.cudagraph_keys[CUDAGraphMode.FULL]
+        assert len(dispatcher.cudagraph_keys[CUDAGraphMode.FULL]) == full_key_count + 1
+
+    def test_dispatcher_inplace_offset_key_rejects_non_uniform_decode(self):
+        dispatcher = self._create_dispatcher()
+
+        with pytest.raises(ValueError, match="uniform decode"):
+            dispatcher.dispatch(
+                num_tokens=3,
+                uniform_decode=False,
+                has_lora=False,
+                start_num_tokens=8,
+                allow_inplace_lazy_key=True,
+                allow_inplace_offset_key=True,
+            )
+
+    def test_dispatcher_inplace_offset_key_respects_disable_full(self):
+        dispatcher = self._create_dispatcher()
+        full_keys_before = set(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            disable_full=True,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+
+        assert rt_mode == CUDAGraphMode.NONE
+        assert key == BatchDescriptor(num_tokens=3, start_num_tokens=8)
+        assert dispatcher.cudagraph_keys[CUDAGraphMode.FULL] == full_keys_before
+
+    def test_dispatcher_inplace_offset_key_supports_piecewise_mode(self):
+        dispatcher = self._create_dispatcher(
+            cudagraph_mode_str="PIECEWISE",
+            compilation_mode=CompilationMode.VLLM_COMPILE,
+        )
+        full_keys_before = set(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+        piecewise_key_count = len(
+            dispatcher.cudagraph_keys[CUDAGraphMode.PIECEWISE])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=3,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+
+        expected_key = BatchDescriptor(
+            num_tokens=3,
+            num_reqs=3,
+            uniform=True,
+            has_lora=False,
+            start_num_tokens=8,
+        )
+        assert rt_mode == CUDAGraphMode.PIECEWISE
+        assert key == expected_key
+        assert dispatcher.cudagraph_keys[CUDAGraphMode.FULL] == full_keys_before
+        assert key in dispatcher.cudagraph_keys[CUDAGraphMode.PIECEWISE]
+        assert len(dispatcher.cudagraph_keys[
+            CUDAGraphMode.PIECEWISE]) == piecewise_key_count + 1
+
+    def test_dispatcher_inplace_offset_key_respects_max_capture_size(self):
+        dispatcher = self._create_dispatcher(cudagraph_capture_sizes=[1, 8])
+        full_keys_before = set(dispatcher.cudagraph_keys[CUDAGraphMode.FULL])
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=9,
+            uniform_decode=True,
+            has_lora=False,
+            start_num_tokens=8,
+            allow_inplace_lazy_key=True,
+            allow_inplace_offset_key=True,
+        )
+
+        assert rt_mode == CUDAGraphMode.NONE
+        assert key == BatchDescriptor(
+            num_tokens=9,
+            num_reqs=None,
+            uniform=True,
+            has_lora=False,
+            start_num_tokens=8,
+        )
+        assert dispatcher.cudagraph_keys[CUDAGraphMode.FULL] == full_keys_before
+
+    def test_dispatcher_inplace_offset_key_requires_query_len_divisibility(self):
+        dispatcher = self._create_dispatcher(
+            cudagraph_capture_sizes=[2, 8],
+            speculative_tokens=1,
+        )
+
+        with pytest.raises(ValueError, match="uniform_decode_query_len"):
+            dispatcher.dispatch(
+                num_tokens=3,
+                uniform_decode=True,
+                has_lora=False,
+                start_num_tokens=8,
+                allow_inplace_lazy_key=True,
+                allow_inplace_offset_key=True,
+            )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Skip if not cuda")
